@@ -23,6 +23,20 @@ class Pinmeto
     private string $endpoint;
 
     /**
+     * Throw an `ApiException` when the API answers with an HTTP error status (4xx or 5xx)
+     *
+     * @var bool
+     */
+    private bool $throw_on_http_error = false;
+
+    /**
+     * The HTTP status code of the most recent API response
+     *
+     * @var int|null
+     */
+    private ?int $last_status_code = null;
+
+    /**
      * The PinMeTo `App ID`
      *
      * @var string
@@ -52,7 +66,9 @@ class Pinmeto
      * 'app_id' - the PinMeTo `App ID`<br>
      * 'app_secret' - the PinMeTo `App Secret`<br>
      * 'account_id' - the PinMeTo `Account ID`<br>
-     * 'mode' - the library working mode: `live` or `test` (defaults to `test`)
+     * 'mode' - the library working mode: `live` or `test`<br>
+     * 'throw_on_http_error' - (optional) set it to `true` to get an `ApiException` for the 4xx and 5xx responses
+     * (defaults to `false`)
      *
      * @throws Exception
      */
@@ -97,6 +113,8 @@ class Pinmeto
         $this->app_secret = $config_data['app_secret'];
         $this->account_id = $config_data['account_id'];
 
+        $this->throw_on_http_error = (bool)($config_data['throw_on_http_error'] ?? false);
+
         $this->endpoint = $this->setEndpoint($config_data['mode']);
     }
 
@@ -112,78 +130,96 @@ class Pinmeto
     }
 
     /**
-     * Get the API Access Token and cache it in the current Session or regenerate it if it has expired
+     * Get the API Access Token from the application's cache or request a new one if it is missing or it has expired
      *
-     * @return string|null
+     * @return string
      * @throws Exception
      */
-    private function authenticate(): string|null
+    private function authenticate(): string
     {
-        // Check if the token is set or it's not expired
-        if(!Cache::has('_pinmeto_token')) {
-            $result = json_decode($this->connect('oauth/token', ['grant_type' => 'client_credentials'], 'POST'));
+        // The token is never shared between different accounts, credentials or working modes
+        $cache_key = 'pinmeto_token_'.hash('sha256', implode("\n", [$this->endpoint, $this->account_id, $this->app_id, $this->app_secret]));
 
-            if(empty($result->access_token)) {
-                throw new Exception("Could not retrieve the token's value");
-            }
+        $token = Cache::get($cache_key);
 
-            Cache::put('_pinmeto_token', $result->access_token, $result->expires_in);
+        if(is_string($token) && $token !== '') {
+            return $token;
         }
 
-        return Cache::get('_pinmeto_token');
+        $response = Http::withBasicAuth($this->app_id, $this->app_secret)
+            ->asForm()
+            ->post($this->endpoint.'/oauth/token', ['grant_type' => 'client_credentials']);
+
+        $this->last_status_code = $response->status();
+
+        $result = json_decode($response->body());
+
+        if($response->status() >= 400 || empty($result->access_token)) {
+            throw new ApiException("Could not retrieve the token's value", $response->status(), $response->body());
+        }
+
+        // Renew the token one minute early, so it does not expire during a request
+        Cache::put($cache_key, $result->access_token, (int)($result->expires_in ?? 0) - 60);
+
+        return $result->access_token;
     }
 
     /**
-     * Perform the actual connection and get the requested data, if available
+     * Build the base URL for the Locations V2 API
      *
-     * @param string $call The API method to call
+     * @return string
+     */
+    private function locationsUrl(): string
+    {
+        return $this->endpoint.'/v'.self::_API_VERSION_LOCATIONS.'/'.rawurlencode($this->account_id).'/';
+    }
+
+    /**
+     * Build the base URL for the Metrics V3 API
+     *
+     * @return string
+     */
+    private function metricsUrl(): string
+    {
+        return $this->endpoint.'/listings/v'.self::_API_VERSION_METRICS.'/'.rawurlencode($this->account_id).'/';
+    }
+
+    /**
+     * Call the API and get the requested data, if available
+     *
+     * @param string $url The full URL to call
      * @param array $parameters Any data that should be transmitted
      * @param string $method The HTTP method
-     * @return bool|string|stdClass
+     * @return string
      * @throws Exception
      */
-    private function connect(string $call, array $parameters = array(), string $method = 'GET'): bool|string|stdClass
+    private function connect(string $url, array $parameters = [], string $method = 'GET'): string
     {
-        $url = $this->endpoint;
+        $request = Http::withToken($this->token)->asJson();
 
-        // Handle authorization headers
-        if(str_contains($call, "token")) {
-            $url .= '/'.$call;
-
-            $headers = [
-                'Content-Type' => 'application/x-www-form-urlencoded',
-                'Authorization' => 'Basic ' . base64_encode($this->app_id.':'.$this->app_secret),
-            ];
+        if($method === 'GET') {
+            $response = $request->get($url.(count($parameters) > 0 ? '?'.http_build_query($parameters) : ''));
         } else {
-            $headers = [
-                'Content-Type' => 'application/json',
-                'Authorization' => 'Bearer '.$this->token,
-            ];
+            $response = $request->{strtolower($method)}($url, $parameters);
         }
 
-        // In case of locations V2 API
-        if(!str_contains($call, "token") && !str_contains($call, "google") && !str_contains($call, "facebook")) {
-            $url = $this->endpoint.'/v'.self::_API_VERSION_LOCATIONS.'/'.$this->account_id.'/'.$call;
-        }
+        $this->last_status_code = $response->status();
 
-        if(str_contains($call, "categories/")) {
-            $url = $this->endpoint.'/v'.self::_API_VERSION_LOCATIONS.'/'.$this->account_id.'/'.$call;
+        if($this->throw_on_http_error && $response->status() >= 400) {
+            throw new ApiException('The API request failed with the HTTP status '.$response->status(), $response->status(), $response->body());
         }
-
-        // In case of metrics V3 API
-        if((str_contains($call, "google") || str_contains($call, "facebook")) && !str_contains($call, "categories")) {
-            $url = $this->endpoint.'/listings/v'.self::_API_VERSION_METRICS.'/'.$this->account_id.'/'.$call;
-        }
-
-        // Add query parameters for GET requests
-        if ($method === 'GET' && !empty($parameters)) {
-            $url .= '?'.http_build_query($parameters);
-        }
-
-        // Make the HTTP request
-        $response = Http::withHeaders($headers)->{strtolower($method)}($url, $parameters);
 
         return $response->body();
+    }
+
+    /**
+     * Get the HTTP status code of the most recent API response
+     *
+     * @return int|null
+     */
+    public function getLastStatusCode(): ?int
+    {
+        return $this->last_status_code;
     }
 
     /**
@@ -199,7 +235,7 @@ class Pinmeto
      */
     public function getLocations(array $parameters = []): bool|string|stdClass
     {
-        return $this->connect('locations', $parameters);
+        return $this->connect($this->locationsUrl().'locations', $parameters);
     }
 
     /**
@@ -211,7 +247,7 @@ class Pinmeto
      */
     public function getLocation(string $store_id): bool|string|stdClass
     {
-        return $this->connect('locations/'.$store_id);
+        return $this->connect($this->locationsUrl().'locations/'.rawurlencode($store_id));
     }
 
     /**
@@ -224,7 +260,7 @@ class Pinmeto
      */
     public function createLocation(array $parameters = [], bool $upsert = false): bool|string|stdClass
     {
-        return $this->connect('locations/'.($upsert ? '?upsert=true' : ''), $parameters, 'POST');
+        return $this->connect($this->locationsUrl().'locations/'.($upsert ? '?upsert=true' : ''), $parameters, 'POST');
     }
 
     /**
@@ -237,7 +273,7 @@ class Pinmeto
      */
     public function updateLocation(string $store_id, array $parameters = []): bool|string|stdClass
     {
-        return $this->connect('locations/'.$store_id, $parameters, 'PUT');
+        return $this->connect($this->locationsUrl().'locations/'.rawurlencode($store_id), $parameters, 'PUT');
     }
 
     /**
@@ -268,7 +304,7 @@ class Pinmeto
             $parameters['fields'] = implode(",", $fields);
         }
 
-        return $this->connect('insights/'.$source.'/'.($store_id !== '' ? $store_id : ''), $parameters);
+        return $this->connect($this->metricsUrl().'insights/'.$source.'/'.rawurlencode($store_id), $parameters);
     }
 
     /**
@@ -287,15 +323,15 @@ class Pinmeto
             'to' => $to_date,
         ];
 
-        return $this->connect('insights/google-keywords/'.($store_id !== '' ? $store_id : ''), $parameters);
+        return $this->connect($this->metricsUrl().'insights/google-keywords/'.rawurlencode($store_id), $parameters);
     }
 
     /**
      * Get the ratings data for all locations or for a specific location
      *
      * @param string $source The data source (`google` or `facebook`))
-     * @param string $from_date The start date of the calendaristic interval, in the YYYY-MM format
-     * @param string $to_date The end date of the calendaristic interval, in the YYYY-MM format
+     * @param string $from_date The start date of the calendaristic interval, in the YYYY-MM-DD format
+     * @param string $to_date The end date of the calendaristic interval, in the YYYY-MM-DD format
      * @param string $store_id (optional) The specific Store ID
      * @return bool|string|stdClass
      * @throws Exception
@@ -311,7 +347,7 @@ class Pinmeto
             'to' => $to_date,
         ];
 
-        return $this->connect('ratings/'.$source.'/'.($store_id !== '' ? $store_id : ''), $parameters);
+        return $this->connect($this->metricsUrl().'ratings/'.$source.'/'.rawurlencode($store_id), $parameters);
     }
 
     /**
@@ -327,6 +363,6 @@ class Pinmeto
             throw new Exception("The provided network name is not valid. Possible values: `".implode('`, `', self::_NETWORKS)."`");
         }
 
-        return $this->connect('categories/'.$network);
+        return $this->connect($this->locationsUrl().'categories/'.$network);
     }
 }

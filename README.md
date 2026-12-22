@@ -8,7 +8,7 @@ Integration with PinMeTo offers the ability to fetch information and send update
 * Locations
 * Insights (Google&trade; and Facebook&trade;)
 * Keywords (Google&trade;)
-* Reviews (Google&trade; and Facebook&trade;)
+* Ratings (Google&trade; and Facebook&trade;)
 
 ## Table Of Content
 * [Requirements](#requirements)
@@ -22,6 +22,9 @@ Integration with PinMeTo offers the ability to fetch information and send update
   * [Get locations Google keywords](#google-keywords)
   * [Get locations ratings](#ratings)
   * [Get network categories](#network-categories)
+* [Error handling](#error-handling)
+* [Access token cache](#access-token-cache)
+* [Tests](#tests)
 * [License](#license)
 * [PinMeTo official API documentation](#pinmeto-official-api-documentation)
 * [Disclaimer](#disclaimer)
@@ -31,22 +34,22 @@ Integration with PinMeTo offers the ability to fetch information and send update
 
 * a [PinMeTo](https://www.pinmeto.com/login) user account with API access enabled
 * PHP >= 8.1
-* [Laravel](https://github.com/laravel/laravel) >= 10.0
+* [Laravel](https://github.com/laravel/laravel) >= 10.0 (tested with 10, 11, 12 and 13)
 * [Guzzle](https://github.com/guzzle/guzzle) >= 7.8
 
 ## Installation
 
-You can install the PinMeTo Larvel package via Composer. Run the following command in your terminal:
+You can install the PinMeTo Laravel package via Composer. Run the following command in your terminal:
 
 ```bash
 composer require liviu-hariton/pinmeto-laravel
 ```
 Laravel will automatically register the package.
 
-Publish the config file of this package with this command (and choose `LHDev\PinmetoLaravel` from the presented list)
+If you want to change the config file of this package, publish it with this command
 
 ```bash
-php artisan vendor:publish
+php artisan vendor:publish --tag=pinmeto-config
 ```
 The following config file will be published in `config/pinmeto.php`
 
@@ -56,6 +59,7 @@ return [
     'app_secret' => env('PINMETO_APP_SECRET', ''), // the PinMeTo `App Secret`
     'account_id' => env('PINMETO_ACCOUNT_ID', ''), // the PinMeTo `Account ID`
     'mode' => env('PINMETO_MODE', 'test'), // the library working mode: `live` or `test` (defaults to `test`)
+    'throw_on_http_error' => env('PINMETO_THROW_ON_HTTP_ERROR', false), // throw an exception for the 4xx and 5xx responses
 ];
 ```
 Edit your `.env` file and add the following to it:
@@ -65,7 +69,7 @@ PINMETO_APP_ID=
 PINMETO_APP_SECRET=
 PINMETO_ACCOUNT_ID=
 PINMETO_MODE=
-````
+```
 You can get the `Account ID`, `App ID` and `App Secret` values from your [PinMeTo Account Settings](https://places.pinmeto.com/account-settings/)
 
 The `PINMETO_MODE` can have one of the `test` or `live` values, depending on what stage of the PinMeTo API you want to use.
@@ -108,7 +112,7 @@ class YourController extends Controller
     public function yourMethod(Pinmeto $pinmeto)
     {
         $parameters = [
-            'pagesize' => '2' // Number of locations that the request returns, default 100, max 250
+            'pagesize' => '2', // Number of locations that the request returns, default 100, max 250
             'next' => '569652a91151474860f5e173', // (string) Id of starting point to next page
             'before' => '569649b49c5ec8685e11175e', // (string) Id of starting point to previous page
         ];
@@ -133,7 +137,7 @@ class YourController extends Controller
 {
     public function yourMethod(Pinmeto $pinmeto)
     {
-        $store_id = 8;
+        $store_id = '8';
         
         $location_data = $pinmeto->getLocation($store_id);
 
@@ -225,7 +229,7 @@ class YourController extends Controller
 {
     public function yourMethod(Pinmeto $pinmeto)
     {
-        $store_id = 8;
+        $store_id = '8';
         
         $parameters = [
             'name' => 'The new store name',
@@ -290,7 +294,7 @@ class YourController extends Controller
             source: 'facebook', // the source can be either `facebook` or `google`
             from_date: '2024-01-01', // the format is `YYYY-MM-DD`
             to_date: '2024-03-31', // the format is `YYYY-MM-DD`
-            store_id: 8
+            store_id: '8'
         );
 
         /* ... rest of your code ... */
@@ -339,7 +343,7 @@ class YourController extends Controller
         $keywords = $pinmeto->getKeywords(
             from_date: '2024-01', // the format is `YYYY-MM`
             to_date: '2024-03', // the format is `YYYY-MM`
-            store_id: 8
+            store_id: '8'
         );
 
         /* ... rest of your code ... */
@@ -390,7 +394,7 @@ class YourController extends Controller
             source: 'facebook', // the source can be either `facebook` or `google`
             from_date: '2024-01-01', // the format is `YYYY-MM-DD`
             to_date: '2024-03-31', // the format is `YYYY-MM-DD`
-            store_id: 8
+            store_id: '8'
         );
 
         /* ... rest of your code ... */
@@ -403,7 +407,6 @@ class YourController extends Controller
 Get the list of categories per network. The available networks are `google` or `apple` or `facebook` or `bing`
 
 ```php
-
 <?php
 
 namespace App\Http\Controllers;
@@ -422,6 +425,46 @@ class YourController extends Controller
     }
 }
 ```
+
+## Error handling
+
+By default, the response body is returned even if the API answers with an HTTP error. You can check the HTTP status code of the most recent response:
+
+```php
+$location = $pinmeto->getLocation('8');
+
+if($pinmeto->getLastStatusCode() === 404) {
+    // The location does not exist
+}
+```
+
+Or you can add `PINMETO_THROW_ON_HTTP_ERROR=true` to your `.env` file to get an exception for every `4xx` and `5xx` response. If you already published the config file, add the `throw_on_http_error` line to it.
+
+```php
+use LHDev\PinmetoLaravel\ApiException;
+
+try {
+    $location = $pinmeto->getLocation('8');
+} catch(ApiException $e) {
+    echo $e->getStatusCode(); // e.g. 404
+    echo $e->getResponseBody(); // The response body, as sent by the API
+}
+```
+
+An `ApiException` is always thrown if the access token can't be retrieved.
+
+## Access token cache
+
+The access token is valid for one hour and PinMeTo limits how many tokens you can request. The package keeps the token in the default cache store of your application, so use a persistent store (not `array` or `null`) in production.
+
+## Tests
+
+```bash
+composer install
+composer test
+```
+
+The tests don't call the PinMeTo API and don't need credentials.
 
 ## License
 This library is licensed under the MIT License. See the [LICENSE.md](LICENSE.md) file for details.
