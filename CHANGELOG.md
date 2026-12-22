@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.1 - Unreleased
+## v0.2.1 - 2026-12-22
 
 This version was tested with simulated API responses, not with a real PinMeTo account. If you find a problem, please [open an issue](https://github.com/liviu-hariton/pinmeto-laravel/issues).
 
