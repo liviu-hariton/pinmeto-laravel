@@ -85,3 +85,12 @@ fabric.properties
 *.iml
 out
 gen
+
+# macOS
+.DS_Store
+
+# Composer and PHPUnit
+/vendor/
+composer.lock
+.phpunit.cache
+.phpunit.result.cache
