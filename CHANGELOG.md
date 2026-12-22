@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.0.0-beta.1 - Unreleased
+## v1.0.0-beta.1 - 2026-12-22
 
 This version has breaking changes. Please read the [upgrade guide](UPGRADE.md). It was tested with simulated API responses and compared with the PinMeTo API specifications, but not tested with a real PinMeTo account.
 
