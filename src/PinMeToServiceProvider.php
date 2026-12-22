@@ -24,7 +24,6 @@ class PinMeToServiceProvider extends ServiceProvider
                 'app_secret' => config('pinmeto.app_secret'),
                 'account_id' => config('pinmeto.account_id'),
                 'mode' => config('pinmeto.mode'),
-                'throw_on_http_error' => config('pinmeto.throw_on_http_error'),
             ];
 
             return new Pinmeto($config_data);

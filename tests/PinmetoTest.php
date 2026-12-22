@@ -1,11 +1,17 @@
 <?php
 
+declare(strict_types=1);
+
 namespace LHDev\PinmetoLaravel\Tests;
 
-use Exception;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
-use LHDev\PinmetoLaravel\ApiException;
+use InvalidArgumentException;
+use LHDev\PinMeToAPI\AuthenticationException;
+use LHDev\PinMeToAPI\ConnectionException;
+use LHDev\PinMeToAPI\NotFoundException;
+use LHDev\PinMeToAPI\RateLimitException;
 use LHDev\PinmetoLaravel\Pinmeto;
 use LHDev\PinmetoLaravel\PinMeToServiceProvider;
 use Orchestra\Testbench\TestCase;
@@ -36,10 +42,14 @@ class PinmetoTest extends TestCase
 
                 return $app_id === 'bad-app'
                     ? Http::response('{"error":"invalid_client"}', 400)
-                    : Http::response(['access_token' => 'token-'.$app_id, 'expires_in' => $app_id === 'short-app' ? 30 : 3600]);
+                    : Http::response(['access_token' => 'token-'.$app_id, 'expires_in' => 3600]);
             }
 
-            return str_ends_with($request->url(), '/missing') ? Http::response('{"error":"not found"}', 404) : Http::response('{"ok":true}');
+            if(preg_match('~/status-(\d+)$~', $request->url(), $matches)) {
+                return Http::response('{"message":"Failed"}', (int)$matches[1], ['X-RateLimit-Reset' => '1796634922']);
+            }
+
+            return Http::response('{"ok":true}');
         });
     }
 
@@ -57,12 +67,18 @@ class PinmetoTest extends TestCase
         return Http::recorded()->last()[0];
     }
 
-    public function testTokenRequestIsFormEncoded(): void
+    public function testInjectionDoesNotCallTheApi(): void
     {
         $this->client();
 
-        Http::assertSentCount(1);
-        $request = $this->lastRequest();
+        Http::assertSentCount(0);
+    }
+
+    public function testTokenRequest(): void
+    {
+        $this->client()->getLabels();
+
+        $request = Http::recorded()->first()[0];
 
         $this->assertSame('POST https://api.test.pinmeto.com/oauth/token', $request->method().' '.$request->url());
         $this->assertSame(['application/x-www-form-urlencoded'], $request->header('Content-Type'));
@@ -70,137 +86,133 @@ class PinmetoTest extends TestCase
         $this->assertSame('grant_type=client_credentials', $request->body());
     }
 
-    public function testEveryMethodCallsTheExpectedUrl(): void
+    public function testRequests(): void
     {
         $api = $this->client();
-        $dates = ['2024-01-01', '2024-03-31'];
-        $query = '?from=2024-01-01&to=2024-03-31';
+        $locations = 'https://locations.api.test.pinmeto.com/v4/account/locations';
+        $listings = 'https://api.test.pinmeto.com/listings/';
 
         $calls = [
-            ['GET', '/v2/account/locations', fn() => $api->getLocations()],
-            ['GET', '/v2/account/locations?pagesize=2', fn() => $api->getLocations(['pagesize' => 2])],
-            ['GET', '/v2/account/locations/8', fn() => $api->getLocation('8')],
-            ['POST', '/v2/account/locations/', fn() => $api->createLocation(['name' => 'x'])],
-            ['POST', '/v2/account/locations/?upsert=true', fn() => $api->createLocation(['name' => 'x'], true)],
-            ['PUT', '/v2/account/locations/8', fn() => $api->updateLocation('8', ['name' => 'x'])],
-            ['GET', '/listings/v3/account/insights/google/'.$query, fn() => $api->getMetrics('google', ...$dates)],
-            ['GET', '/listings/v3/account/insights/facebook/8'.$query.'&fields=a%2Cb', fn() => $api->getMetrics('facebook', $dates[0], $dates[1], ['a', 'b'], '8')],
-            ['GET', '/listings/v3/account/insights/google-keywords/8?from=2024-01&to=2024-03', fn() => $api->getKeywords('2024-01', '2024-03', '8')],
-            ['GET', '/listings/v3/account/ratings/google/'.$query, fn() => $api->getRatings('google', ...$dates)],
-            ['GET', '/listings/v3/account/ratings/facebook/8'.$query, fn() => $api->getRatings('facebook', $dates[0], $dates[1], '8')],
-            ['GET', '/v2/account/categories/google', fn() => $api->getNetworkCategories('google')],
+            ['GET '.$locations.'?page=2&fields=storeId%2Cname', '', fn() => $api->getLocations(['page' => 2, 'fields' => ['storeId', 'name']])],
+            ['GET '.$locations.'/a%2Fb%3Fc%20%7Bd%7D', '', fn() => $api->getLocation('a/b?c {d}')],
+            ['POST '.$locations.'?upsert=true&publish=false', '{"name":"x"}', fn() => $api->createLocation(['name' => 'x'], true, false)],
+            ['PATCH '.$locations.'/google-hq', '{"name":"x"}', fn() => $api->updateLocation('google-hq', ['name' => 'x'])],
+            ['GET '.$listings.'v4/account/locations/8/insights/apple?from=a&to=b', '', fn() => $api->getMetrics('apple', 'a', 'b', '8')],
+            ['GET '.$listings.'v3/account/ratings/google?from=a&to=b', '', fn() => $api->getRatings('google', 'a', 'b')],
         ];
 
-        foreach($calls as [$method, $path, $call]) {
-            $this->assertSame('{"ok":true}', $call());
+        foreach($calls as [$expected, $body, $call]) {
+            $this->assertSame(['ok' => true], $call());
 
             $request = $this->lastRequest();
 
-            $this->assertSame($method.' https://api.test.pinmeto.com'.$path, $request->method().' '.$request->url());
+            $this->assertSame($expected, $request->method().' '.$request->url());
+            $this->assertSame($body, $request->body());
+            $this->assertSame($body === '' ? [] : ['application/json'], $request->header('Content-Type'));
             $this->assertSame(['Bearer token-app'], $request->header('Authorization'));
-            $this->assertSame($method === 'GET' ? '' : '{"name":"x"}', $request->body());
         }
     }
 
-    public function testStoreIdDoesNotChangeTheEndpoint(): void
+    public function testImageUpload(): void
     {
-        $api = $this->client();
+        $image = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=');
+        $path = tempnam(sys_get_temp_dir(), 'pinmeto');
+        file_put_contents($path, $image);
 
-        foreach(['google-hq' => 'google-hq', 'token-1' => 'token-1', 'categories/1' => 'categories%2F1', 'a/b?c=1 #{d}' => 'a%2Fb%3Fc%3D1%20%23%7Bd%7D'] as $store_id => $encoded) {
-            $api->getLocation($store_id);
-            $this->assertSame('https://api.test.pinmeto.com/v2/account/locations/'.$encoded, $this->lastRequest()->url());
-            $this->assertSame(['Bearer token-app'], $this->lastRequest()->header('Authorization'));
-
-            $api->getRatings('google', 'a', 'b', $store_id);
-            $this->assertSame('https://api.test.pinmeto.com/listings/v3/account/ratings/google/'.$encoded.'?from=a&to=b', $this->lastRequest()->url());
+        try {
+            $this->client()->uploadCoverImage(['1', '2'], $path, ['GOOGLE', 'FACEBOOK'], false);
+        } finally {
+            unlink($path);
         }
+
+        $request = $this->lastRequest();
+        $this->assertSame('https://media.api.test.pinmeto.com/media/v1/account/coverImage?autoApprove=false', $request->url());
+        $this->assertStringStartsWith('multipart/form-data; boundary=', $request->header('Content-Type')[0]);
+
+        // The parts of the form, without the headers that are not important
+        preg_match_all('~name="([^"]+)"(?:; filename="([^"]+)")?\r\n(.*?)\r\n\r\n(.*?)\r\n--~s', $request->body(), $parts, PREG_SET_ORDER);
+        $contents = array_column($parts, 4, 1);
+        ksort($contents);
+
+        $this->assertSame(['autoApprove' => 'false', 'image' => $image, 'networks' => 'GOOGLE,FACEBOOK', 'storeIds' => '1,2'], $contents);
+        $this->assertStringContainsString('filename="'.basename($path).'"', $request->body());
+        $this->assertStringContainsString('Content-Type: image/png', $request->body());
     }
 
-    public function testTokenIsReusedOnlyForTheSameConfiguration(): void
+    public function testTokenIsKeptInTheApplicationCache(): void
     {
-        $this->client();
-        $this->client();
-        Http::assertSentCount(1);
+        $this->client()->getLabels();
+        $this->client()->getLabels();
+        Http::assertSentCount(3);
 
-        $this->client(['mode' => 'live']);
-        $this->assertSame('https://api.pinmeto.com/oauth/token', $this->lastRequest()->url());
+        Cache::flush();
+        $this->client()->getLabels();
+        Http::assertSentCount(5);
 
-        $this->client(['account_id' => 'other']);
-        $this->client(['app_secret' => 'other']);
-        $this->client(['app_id' => 'other'])->getLocations();
-        Http::assertSentCount(6);
+        $this->travel(3550)->seconds();
+        $this->client()->getLabels();
+        Http::assertSentCount(7);
+    }
+
+    public function testTokenIsNotSharedBetweenConfigurations(): void
+    {
+        $this->client()->getLabels();
+
+        foreach([['mode' => 'live'], ['account_id' => 'other'], ['app_secret' => 'other'], ['app_id' => 'other']] as $index => $config) {
+            $this->client($config)->getLabels();
+            Http::assertSentCount(2 * ($index + 2));
+        }
+
         $this->assertSame(['Bearer token-other'], $this->lastRequest()->header('Authorization'));
     }
 
-    public function testTokenIsRenewedBeforeItExpires(): void
+    public function testRejectedTokenIsForgotten(): void
     {
-        $this->client();
-        $this->travel(3530)->seconds();
-        $this->client();
-        Http::assertSentCount(1);
-
-        $this->travel(20)->seconds();
-        $this->client();
-        Http::assertSentCount(2);
-
-        // A token that is valid for less than one minute is used, but not cached
-        $this->client(['app_id' => 'short-app'])->getLocations();
-        $this->assertSame(['Bearer token-short-app'], $this->lastRequest()->header('Authorization'));
-        $this->client();
-        Http::assertSentCount(5);
-    }
-
-    public function testHttpErrorReturnsTheBodyByDefault(): void
-    {
-        $api = $this->client();
-
-        $this->assertSame('{"error":"not found"}', $api->getLocation('missing'));
-        $this->assertSame(404, $api->getLastStatusCode());
-
-        $api->getLocation('8');
-        $this->assertSame(200, $api->getLastStatusCode());
-    }
-
-    public function testHttpErrorThrowsWhenEnabled(): void
-    {
-        $api = $this->client(['throw_on_http_error' => true]);
-
-        $this->assertSame('{"ok":true}', $api->getLocation('8'));
-
         try {
-            $api->getLocation('missing');
-            $this->fail('An ApiException was expected');
-        } catch(ApiException $e) {
-            $this->assertSame(404, $e->getStatusCode());
-            $this->assertSame('{"error":"not found"}', $e->getResponseBody());
+            $this->client()->getLocation('status-401');
+            $this->fail('An AuthenticationException was expected');
+        } catch(AuthenticationException) {
+            $this->client()->getLabels();
+            Http::assertSentCount(4);
         }
     }
 
-    public function testRejectedCredentialsThrow(): void
+    public function testErrors(): void
     {
-        $this->expectException(ApiException::class);
-        $this->expectExceptionMessage("Could not retrieve the token's value");
-
-        $this->client(['app_id' => 'bad-app']);
-    }
-
-    public function testInvalidConfigurationIsRejected(): void
-    {
-        foreach(['app_id' => '', 'app_secret' => '', 'account_id' => '', 'mode' => 'other'] as $key => $value) {
-            $valid = config('pinmeto.'.$key);
-
-            try {
-                $this->client([$key => $value]);
-            } catch(Exception $e) {
-                $this->assertStringContainsString($key === 'mode' ? 'working mode' : $key, $e->getMessage());
-                config(['pinmeto.'.$key => $valid]);
-                continue;
-            }
-
-            $this->fail('The invalid `'.$key.'` value was accepted');
+        try {
+            $this->client()->getLocation('status-429');
+            $this->fail('A RateLimitException was expected');
+        } catch(RateLimitException $e) {
+            $this->assertSame(1796634922, $e->getResetTime());
         }
 
-        Http::assertSentCount(0);
+        $this->expectException(NotFoundException::class);
+        $this->client()->getLocation('status-404');
+    }
+
+    public function testRejectedCredentials(): void
+    {
+        $this->expectException(AuthenticationException::class);
+
+        $this->client(['app_id' => 'bad-app'])->getLabels();
+    }
+
+    public function testConnectionProblem(): void
+    {
+        Http::swap(new \Illuminate\Http\Client\Factory());
+
+        // Nothing listens on this port
+        Http::globalRequestMiddleware(fn($request) => $request->withUri($request->getUri()->withScheme('http')->withHost('127.0.0.1')->withPort(1)));
+
+        $this->expectException(ConnectionException::class);
+        $this->client()->getLabels();
+    }
+
+    public function testInvalidConfiguration(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->client(['account_id' => '']);
     }
 
     public function testConfigFileCanBePublished(): void
